@@ -23,8 +23,27 @@ let filePath = path.join(dataDir, 'mindbloom.json');
 // Last-resort store if no folder is writable (read-only hosts): lives only as long as the server process.
 let memory: Record<string, any> = {};
 let memoryOnly = false;
-const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+function cleanEnv(value: string | undefined): string {
+  return (value || '').trim().replace(/^["']|["']$/g, '').trim();
+}
+
+function isJwtKey(key: string): boolean {
+  return key.split('.').length === 3;
+}
+
+function isPublicSupabaseKey(key: string): boolean {
+  if (key.startsWith('sb_publishable_')) return true;
+  if (!isJwtKey(key)) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(key.split('.')[1], 'base64url').toString('utf8'));
+    return payload?.role === 'anon';
+  } catch {
+    return false;
+  }
+}
+
+const SUPABASE_URL = cleanEnv(process.env.SUPABASE_URL).replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
+const SUPABASE_KEY = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
 const useSupabase = Boolean(SUPABASE_URL && SUPABASE_KEY);
 const TABLE = 'mindbloom_users';
 
@@ -45,17 +64,29 @@ export function storageStatus(): StorageStatus {
 /** Actively checks that the database answers. Used by /api/health. */
 export async function pingStorage(): Promise<{ ok: boolean; error?: string }> {
   if (!useSupabase) return { ok: true };
+  if (isPublicSupabaseKey(SUPABASE_KEY)) {
+    const error = 'SUPABASE_SERVICE_ROLE_KEY is set to a public/anon key. Use the service_role (or sb_secret_) key from Supabase Settings -> API.';
+    lastSupabaseError = error;
+    supabaseDownUntil = Date.now() + 30_000;
+    return { ok: false, error };
+  }
   try {
     const response = await sb(`${TABLE}?select=client_id&limit=1`);
     if (!response.ok) {
       const text = await response.text().catch(() => '');
-      return { ok: false, error: describeSupabaseError(response.status, text) };
+      const error = describeSupabaseError(response.status, text);
+      lastSupabaseError = error;
+      supabaseDownUntil = Date.now() + 30_000;
+      return { ok: false, error };
     }
     lastSupabaseError = null;
     supabaseDownUntil = 0;
     return { ok: true };
   } catch (error) {
-    return { ok: false, error: describeNetworkError(error) };
+    const message = describeNetworkError(error);
+    lastSupabaseError = message;
+    supabaseDownUntil = Date.now() + 30_000;
+    return { ok: false, error: message };
   }
 }
 
@@ -66,7 +97,7 @@ function describeNetworkError(error: unknown): string {
 }
 
 function describeSupabaseError(status: number, body: string): string {
-  if (status === 401 || status === 403) return 'Supabase rejected the key. Use the service_role key from Settings -> API.';
+  if (status === 401 || status === 403) return 'Supabase rejected the key or RLS blocked the request. Use the service_role (or sb_secret_) key from Settings -> API.';
   if (status === 404 || /PGRST205|does not exist|schema cache/i.test(body)) return 'The table mindbloom_users does not exist yet. Run supabase/schema.sql in the Supabase SQL Editor.';
   if (status >= 500) return 'Supabase is having trouble or the project is paused.';
   return `Supabase returned ${status}.`;
@@ -197,7 +228,8 @@ async function sb(pathAndQuery: string, init: { method?: string; body?: unknown;
       cache: 'no-store',
       headers: {
         apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
+        // Legacy JWT service_role keys require Bearer auth; sb_secret_ keys are opaque and fail with 401 Invalid JWT if sent as Bearer.
+        ...(isJwtKey(SUPABASE_KEY) ? { Authorization: `Bearer ${SUPABASE_KEY}` } : {}),
         'Content-Type': 'application/json',
         ...(init.prefer ? { Prefer: init.prefer } : {})
       },
