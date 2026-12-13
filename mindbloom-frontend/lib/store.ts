@@ -27,23 +27,45 @@ function cleanEnv(value: string | undefined): string {
   return (value || '').trim().replace(/^["']|["']$/g, '').trim();
 }
 
+function cleanSupabaseKey(value: string | undefined): string {
+  return cleanEnv(value).replace(/^Bearer\s+/i, '').trim();
+}
+
 function isJwtKey(key: string): boolean {
   return key.split('.').length === 3;
 }
 
-function isPublicSupabaseKey(key: string): boolean {
-  if (key.startsWith('sb_publishable_')) return true;
-  if (!isJwtKey(key)) return false;
+function parseJwtPayload(key: string): Record<string, any> | null {
+  if (!isJwtKey(key)) return null;
   try {
-    const payload = JSON.parse(Buffer.from(key.split('.')[1], 'base64url').toString('utf8'));
-    return payload?.role === 'anon';
+    return JSON.parse(Buffer.from(key.split('.')[1], 'base64url').toString('utf8'));
   } catch {
-    return false;
+    return null;
   }
 }
 
+function diagnoseKeyConfig(url: string, key: string): string | null {
+  if (key.startsWith('sb_publishable_')) {
+    return 'SUPABASE_SERVICE_ROLE_KEY is set to a publishable (sb_publishable_) key. Use the Secret key (sb_secret_) or legacy service_role key from Supabase Project Settings -> API Keys.';
+  }
+  if (key.startsWith('sbp_')) {
+    return 'SUPABASE_SERVICE_ROLE_KEY is set to a Supabase personal access token (sbp_). Use the project Secret key (sb_secret_) or legacy service_role key from Project Settings -> API Keys.';
+  }
+  const payload = parseJwtPayload(key);
+  if (payload) {
+    if (payload.role === 'anon') {
+      return 'SUPABASE_SERVICE_ROLE_KEY is set to the public anon key. Use the service_role or sb_secret_ key from Project Settings -> API Keys.';
+    }
+    const urlMatch = url.match(/^https?:\/\/([a-z0-9-]+)\.supabase\.co$/i);
+    if (urlMatch && typeof payload.ref === 'string' && payload.ref !== urlMatch[1]) {
+      return `SUPABASE_SERVICE_ROLE_KEY belongs to project "${payload.ref}", but SUPABASE_URL points to "${urlMatch[1]}".`;
+    }
+  }
+  return null;
+}
+
 const SUPABASE_URL = cleanEnv(process.env.SUPABASE_URL).replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
-const SUPABASE_KEY = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
+const SUPABASE_KEY = cleanSupabaseKey(process.env.SUPABASE_SERVICE_ROLE_KEY);
 const useSupabase = Boolean(SUPABASE_URL && SUPABASE_KEY);
 const TABLE = 'mindbloom_users';
 
@@ -64,16 +86,17 @@ export function storageStatus(): StorageStatus {
 /** Actively checks that the database answers. Used by /api/health. */
 export async function pingStorage(): Promise<{ ok: boolean; error?: string }> {
   if (!useSupabase) return { ok: true };
-  if (isPublicSupabaseKey(SUPABASE_KEY)) {
-    const error = 'SUPABASE_SERVICE_ROLE_KEY is set to a public/anon key. Use the service_role (or sb_secret_) key from Supabase Settings -> API.';
-    lastSupabaseError = error;
+  const keyProblem = diagnoseKeyConfig(SUPABASE_URL, SUPABASE_KEY);
+  if (keyProblem) {
+    lastSupabaseError = keyProblem;
     supabaseDownUntil = Date.now() + 30_000;
-    return { ok: false, error };
+    return { ok: false, error: keyProblem };
   }
   try {
     const response = await sb(`${TABLE}?select=client_id&limit=1`);
     if (!response.ok) {
       const text = await response.text().catch(() => '');
+      console.error(`[store] Supabase ping failed (${response.status}): ${text.slice(0, 300)}`);
       const error = describeSupabaseError(response.status, text);
       lastSupabaseError = error;
       supabaseDownUntil = Date.now() + 30_000;
@@ -96,11 +119,27 @@ function describeNetworkError(error: unknown): string {
   return 'Could not reach Supabase. Check SUPABASE_URL (it must look like https://xxxx.supabase.co) and that the project is not paused.';
 }
 
+function extractSupabaseMessage(body: string): string {
+  try {
+    const parsed = JSON.parse(body);
+    const msg = parsed?.message || parsed?.error_description || parsed?.error || parsed?.hint;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim().slice(0, 180);
+  } catch { /* plain text */ }
+  return body.trim().slice(0, 180);
+}
+
 function describeSupabaseError(status: number, body: string): string {
-  if (status === 401 || status === 403) return 'Supabase rejected the key or RLS blocked the request. Use the service_role (or sb_secret_) key from Settings -> API.';
+  const detail = extractSupabaseMessage(body);
+  if (/legacy api keys? (are|is) disabled/i.test(detail)) {
+    return `Supabase returned ${status} (${detail}). Either put your new sb_secret_ key in SUPABASE_SERVICE_ROLE_KEY, or re-enable Legacy API keys in Supabase Project Settings -> API Keys.`;
+  }
+  if (status === 401 || status === 403) {
+    const suffix = detail ? ` (${detail})` : '';
+    return `Supabase returned ${status}${suffix}. Check that SUPABASE_URL matches the same project as SUPABASE_SERVICE_ROLE_KEY and that the key is the active sb_secret_ or service_role key from Project Settings -> API Keys.`;
+  }
   if (status === 404 || /PGRST205|does not exist|schema cache/i.test(body)) return 'The table mindbloom_users does not exist yet. Run supabase/schema.sql in the Supabase SQL Editor.';
   if (status >= 500) return 'Supabase is having trouble or the project is paused.';
-  return `Supabase returned ${status}.`;
+  return detail ? `Supabase returned ${status}: ${detail}` : `Supabase returned ${status}.`;
 }
 
 const emptyProfile = (): Profile => ({ displayName: '', avatar: '🌸', color: '#1d3a2e', bio: '', focus: [], updatedAt: null });
